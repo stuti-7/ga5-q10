@@ -67,7 +67,10 @@ class A2ARoute(APIRoute):
             except RequestValidationError:
                 response = err(422, "INVALID_ARGUMENT",
                                "request failed schema validation")
-            if request.url.path.startswith("/a2a"):
+            path = request.url.path
+            if path.startswith("/a2a") or path.startswith("/.well-known") or path in {
+                "/message:send", "/tasks", "/tasks/"
+            } or path.startswith("/tasks/") or path.startswith("/tasks"):
                 response.headers["content-type"] = A2A_MEDIA_TYPE
             return response
 
@@ -76,7 +79,17 @@ class A2ARoute(APIRoute):
 
 router = APIRouter(route_class=A2ARoute)
 
-BASE_URL = os.environ.get("A2A_BASE_URL", "http://localhost:8000/a2a/")
+def _default_base_url():
+    explicit = os.environ.get("A2A_BASE_URL", "").strip()
+    if explicit:
+        return explicit if explicit.endswith("/") else explicit + "/"
+    render_url = os.environ.get("RENDER_EXTERNAL_URL", "").strip()
+    if render_url:
+        return render_url.rstrip("/") + "/a2a/"
+    return "http://localhost:8000/a2a/"
+
+
+BASE_URL = _default_base_url()
 DB_PATH = os.environ.get("A2A_DB", "/tmp/a2a.db")
 
 MODE_BATCH = "application/vnd.ga5.invoice-claim-batch+json"
@@ -241,58 +254,72 @@ def check_headers(request, *, body=False):
 
 # ------------------------------------------------------------- agent card
 
-AGENT_CARD = {
-    "protocolVersion": "1.0",
-    "name": "GA5 Invoice Action Agent",
-    "description": (
-        "Reads batches of long, noisy invoice case files, extracts the decisive "
-        "facts and evidence, proposes exactly one business action per package, "
-        "and executes only the actions the caller returns an accepted tool "
-        "receipt for."
-    ),
-    "version": "1.0.0",
-    "preferredTransport": "HTTP+JSON",
-    "url": BASE_URL,
-    "provider": {"organization": "TDS GA5", "url": BASE_URL},
-    "capabilities": {
-        "streaming": False,
-        "pushNotifications": False,
-        "stateTransitionHistory": True,
-        "extendedAgentCard": False,
-    },
-    "supportedInterfaces": [
-        {"url": BASE_URL, "protocolBinding": "HTTP+JSON", "protocolVersion": "1.0"}
-    ],
-    "defaultInputModes": [MODE_BATCH, MODE_RESULTS, "application/json"],
-    "defaultOutputModes": [MODE_PROPOSALS, MODE_RECEIPTS, "application/json"],
-    "securitySchemes": {
-        "bearerAuth": {"type": "http", "scheme": "bearer",
-                       "description": "Per-tenant Bearer token; each token is a distinct principal."}
-    },
-    "security": [{"bearerAuth": []}],
-    "skills": [
-        {
-            "id": "invoice_action_agent",
-            "name": "Invoice Action Agent",
-            "description": (
-                "Reconciles invoices, purchase orders, goods receipts, credit notes "
-                "and policy memos inside a claim batch, then chooses one of "
-                "settle_invoice, request_approval, hold_invoice, reject_duplicate or "
-                "open_exception per package with verbatim source evidence, and "
-                "finalises accepted actions against grader tool receipts."
-            ),
-            "tags": ["invoice", "accounts-payable", "reconciliation",
-                     "approval", "duplicate-detection", "exception-handling",
-                     "a2a"],
-            "examples": [
-                "Propose one action for each package in invoice claim batch BATCH-2031.",
-                "Finalise the approved proposals using these tool receipts.",
-            ],
-            "inputModes": [MODE_BATCH, MODE_RESULTS],
-            "outputModes": [MODE_PROPOSALS, MODE_RECEIPTS],
-        }
-    ],
-}
+def build_agent_card(request=None):
+    configured = os.environ.get("A2A_BASE_URL", "").strip()
+    candidates = []
+    if configured:
+        candidates.append(configured)
+    if request is not None:
+        candidates.append(str(request.base_url))
+        candidates.append(str(request.base_url).rstrip("/") + "/a2a/")
+    if not candidates:
+        candidates.append("http://localhost:8000/a2a/")
+    seen = []
+    for item in candidates:
+        if item not in seen:
+            seen.append(item)
+    interfaces = [{"url": url, "protocolBinding": "HTTP+JSON",
+                   "protocolVersion": "1.0"} for url in seen]
+    return {
+        "protocolVersion": "1.0",
+        "name": "GA5 Invoice Action Agent",
+        "description": (
+            "Reads batches of long, noisy invoice case files, extracts the decisive "
+            "facts and evidence, proposes exactly one business action per package, "
+            "and executes only the actions the caller returns an accepted tool "
+            "receipt for."
+        ),
+        "version": "1.0.0",
+        "preferredTransport": "HTTP+JSON",
+        "url": seen[0],
+        "provider": {"organization": "TDS GA5", "url": seen[0]},
+        "capabilities": {
+            "streaming": False,
+            "pushNotifications": False,
+            "stateTransitionHistory": True,
+            "extendedAgentCard": False,
+        },
+        "supportedInterfaces": interfaces,
+        "defaultInputModes": [MODE_BATCH, MODE_RESULTS, "application/json"],
+        "defaultOutputModes": [MODE_PROPOSALS, MODE_RECEIPTS, "application/json"],
+        "securitySchemes": {
+            "bearerAuth": {"type": "http", "scheme": "bearer",
+                           "description": "Per-tenant Bearer token; each token is a distinct principal."}
+        },
+        "security": [{"bearerAuth": []}],
+        "skills": [
+            {
+                "id": "invoice_action_agent",
+                "name": "Invoice Action Agent",
+                "description": (
+                    "Reconciles invoices, purchase orders, goods receipts, credit notes "
+                    "and policy memos inside a claim batch, then chooses one of "
+                    "settle_invoice, request_approval, hold_invoice, reject_duplicate or "
+                    "open_exception per package with verbatim source evidence, and "
+                    "finalises accepted actions against grader tool receipts."
+                ),
+                "tags": ["invoice", "accounts-payable", "reconciliation",
+                         "approval", "duplicate-detection", "exception-handling",
+                         "a2a"],
+                "examples": [
+                    "Propose one action for each package in invoice claim batch BATCH-2031.",
+                    "Finalise the approved proposals using these tool receipts.",
+                ],
+                "inputModes": [MODE_BATCH, MODE_RESULTS],
+                "outputModes": [MODE_PROPOSALS, MODE_RECEIPTS],
+            }
+        ],
+    }
 
 
 def card_response(request):
@@ -302,7 +329,7 @@ def card_response(request):
     plain JSON."""
     accept = (request.headers.get("accept") or "").lower()
     media = A2A_MEDIA_TYPE if "a2a+json" in accept else JSON_MEDIA_TYPE
-    return JSONResponse(AGENT_CARD, media_type=media)
+    return JSONResponse(build_agent_card(request), media_type=media)
 
 
 @router.get("/.well-known/agent-card.json")
@@ -1025,6 +1052,7 @@ def any_data_part(message):
     return None
 
 
+@router.post("/message:send")
 @router.post("/a2a/message:send")
 async def message_send(request: Request):
     who, bad = check_headers(request, body=True)
@@ -1284,6 +1312,7 @@ async def continue_task(who, message, message_id, fingerprint):
 
 # ------------------------------------------------------------- task reads
 
+@router.get("/tasks")
 @router.get("/a2a/tasks")
 async def list_tasks(request: Request):
     who, bad = check_headers(request)
@@ -1297,6 +1326,7 @@ async def list_tasks(request: Request):
     return A2AJSONResponse(fit({"tasks": tasks}))
 
 
+@router.get("/tasks/{task_id}")
 @router.get("/a2a/tasks/{task_id}")
 async def get_task(task_id: str, request: Request):
     who, bad = check_headers(request)
@@ -1308,6 +1338,7 @@ async def get_task(task_id: str, request: Request):
     return task_response(task)
 
 
+@router.post("/tasks/{task_id}:cancel")
 @router.post("/a2a/tasks/{task_id}:cancel")
 async def cancel_task(task_id: str, request: Request):
     who, bad = check_headers(request)
